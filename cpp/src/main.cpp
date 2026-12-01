@@ -1,12 +1,12 @@
-// Day 2: load the model, run embedding -> RMSNorm -> q/k/v projections for layer 0,
-// and dump the results so python/compare.py can check them against Hugging Face.
-//
-// Usage: ./tinyinfer <model.bin> <prompt_ids.txt> <dump_dir>
+
+
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
+#include "engine.h"
 #include "model.h"
 #include "ops.h"
 
@@ -16,10 +16,12 @@ static void write_bin(const std::string &path, const std::vector<float> &v) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        std::cerr << "usage: " << argv[0] << " <model.bin> <prompt_ids.txt> <dump_dir>\n";
+    if (argc < 4) {
+        std::cerr << "usage: " << argv[0] << " <model.bin> <prompt_ids.txt> <dump_dir> [gen_tokens=20]\n";
         return 1;
     }
+    const int gen_tokens = argc > 4 ? std::atoi(argv[4]) : 20;
+
     Model m;
     if (!m.load(argv[1])) return 1;
     const FileHeader &c = m.cfg;
@@ -32,34 +34,49 @@ int main(int argc, char **argv) {
         int t;
         while (f >> t) ids.push_back(t);
     }
-    printf("prompt has %zu tokens\n", ids.size());
+    if (ids.empty()) { std::cerr << "no prompt tokens\n"; return 1; }
+    const int total = (int)ids.size() + gen_tokens;
+    if (total > c.max_seq_len) { std::cerr << "prompt + gen_tokens exceeds max_seq_len\n"; return 1; }
+    printf("prompt has %zu tokens, generating %d\n", ids.size(), gen_tokens);
 
-    const int q_dim = c.n_heads * c.head_dim, kv_dim = c.n_kv_heads * c.head_dim;
-    std::vector<float> x(c.dim), xn(c.dim), q(q_dim), k(kv_dim), v(kv_dim);
-    std::vector<float> d_embed, d_norm, d_q, d_k, d_v;
-    const LayerWeights &L0 = m.layers[0];
+    RunState s(c, total);
+    Dumps d;
 
-    for (int t : ids) {  // one token position at a time
-        embed_lookup(x.data(), m.tok_embed, t, c.dim);
-        rmsnorm(xn.data(), x.data(), L0.attn_norm, c.dim, c.rms_eps);
-        matvec(q.data(), L0.wq, xn.data(), q_dim, c.dim);
-        matvec(k.data(), L0.wk, xn.data(), kv_dim, c.dim);
-        matvec(v.data(), L0.wv, xn.data(), kv_dim, c.dim);
-
-        d_embed.insert(d_embed.end(), x.begin(), x.end());
-        d_norm.insert(d_norm.end(), xn.begin(), xn.end());
-        d_q.insert(d_q.end(), q.begin(), q.end());
-        d_k.insert(d_k.end(), k.begin(), k.end());
-        d_v.insert(d_v.end(), v.begin(), v.end());
-    }
+    // ---- prefill: run the prompt through the model, recording intermediates ----
+    const float *logits = nullptr;
+    for (size_t p = 0; p < ids.size(); p++) logits = forward(m, s, ids[p], (int)p, &d);
 
     std::string dir = argv[3];
     std::filesystem::create_directories(dir);
-    write_bin(dir + "/embed.bin", d_embed);
-    write_bin(dir + "/l0_attn_norm.bin", d_norm);
-    write_bin(dir + "/l0_q_proj.bin", d_q);
-    write_bin(dir + "/l0_k_proj.bin", d_k);
-    write_bin(dir + "/l0_v_proj.bin", d_v);
-    printf("wrote dumps to %s\n", dir.c_str());
+    write_bin(dir + "/embed.bin", d.embed);
+    write_bin(dir + "/l0_attn_norm.bin", d.l0_attn_norm);
+    write_bin(dir + "/l0_q_proj.bin", d.l0_q_proj);
+    write_bin(dir + "/l0_k_proj.bin", d.l0_k_proj);
+    write_bin(dir + "/l0_v_proj.bin", d.l0_v_proj);
+    write_bin(dir + "/l0_attn_out.bin", d.l0_attn_out);
+    write_bin(dir + "/l0_mlp_out.bin", d.l0_mlp_out);
+    write_bin(dir + "/l0_out.bin", d.l0_out);
+    write_bin(dir + "/last_layer_out.bin", d.last_layer_out);
+    write_bin(dir + "/final_norm.bin", d.final_norm);
+    write_bin(dir + "/logits.bin", d.logits);
+
+    // ---- greedy generation ----
+    std::vector<int> generated;
+    auto t0 = std::chrono::steady_clock::now();
+    int next = argmax(logits, c.vocab_size);
+    for (int g = 0; g < gen_tokens; g++) {
+        generated.push_back(next);
+        if (g == gen_tokens - 1) break;
+        logits = forward(m, s, next, (int)ids.size() + g);
+        next = argmax(logits, c.vocab_size);
+    }
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    std::ofstream out(dir + "/generated_ids.txt");
+    for (int t : generated) out << t << " ";
+    out << "\n";
+    printf("generated ids:");
+    for (int t : generated) printf(" %d", t);
+    printf("\n%d tokens in %.2f s (%.2f tok/s)\n", gen_tokens, secs, gen_tokens / secs);
     return 0;
 }
