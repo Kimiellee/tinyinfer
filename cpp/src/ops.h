@@ -1,6 +1,11 @@
 
 #include <cmath>
 
+// Copy row `token` of the embedding table into out.  table: [vocab, dim]
+inline void embed_lookup(float *out, const float *table, int token, int dim) {
+    std::memcpy(out, table + (size_t)token * dim, sizeof(float) * dim);
+}
+
 void rmsnorm(float* out, const float* x, const float* w, int n, float eps) {
     double ss = 0.0;
     for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];

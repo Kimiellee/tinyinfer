@@ -6,9 +6,9 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include "ops.h"
 #include "engine.h"
 #include "model.h"
-#include "ops.h"
 
 static void write_bin(const std::string &path, const std::vector<float> &v) {
     std::ofstream f(path, std::ios::binary);

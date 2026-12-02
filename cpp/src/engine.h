@@ -5,7 +5,6 @@
 #include <cstring>
 #include <vector>
 #include "model.h"
-#include "ops.h"
 
 // Optional recording of intermediate values (names match python/reference.py).
 // Values are appended per token position, so the final shape is (seq_len, features).
